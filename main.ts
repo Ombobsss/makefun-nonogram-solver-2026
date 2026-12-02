@@ -1,18 +1,18 @@
 // Nonogram solver — make.fun bounty nonogram-solver-01-run-20261202.
-// Strategi FINAL v3.1 (DESIGN.md, terkunci 2 Des 2026 ~02:00 WIB):
-//   kecil-menengah (WxH <= 2500): probe + incremental DFS (cap 150.000 CU),
-//     fallback BP-Decimation bila DFS gagal.
-//   besar (WxH > 2500): lineSolve root -> Pass R Repair dulu (long-sweep 95x
-//     damp 0,35 gamma 1,0 + erasure repair cap 20.000 CU, fraksi [0,03, 0,15],
-//     dfsCap 15.000 CU) -> Pass 1 attempt-0 BP-Decimation (cap1 =
-//     min(48.000, sisa/nBelumCoba)) -> Pass 2 greedy continuation attempt>=1
-//     (cap2 = min(PER_LARGE - cuAttempt0, sisa)).
-//   GLOBAL 300.000 CU, PER_LARGE 110.000 CU. Semua budget berbasis KERJA
-//   (line solves), TIDAK PERNAH berbasis jam dinding — deterministik.
-//   Fallback-first: grid '.' ditulis dulu untuk ke-10 puzzle, baru ditimpa
-//   bila solusi lolos verify() penuh.
-// solveLine/lineSolve/probe/verify dipakai dari nonogram.mjs (kit, verbatim).
-// bpLine / DFS / BP-Decimation / Repair ditulis di sesi ini dari DESIGN.md.
+// Strategy FINAL v3.1 (DESIGN.md, locked 2 Dec 2026 ~02:00 WIB):
+//   small-medium (WxH <= 2500): probe + incremental DFS (cap 150,000 CU),
+//     fallback BP-Decimation if DFS fails.
+//   large (WxH > 2500): lineSolve root -> Pass R Repair first (long-sweep 95x
+//     damp 0.35 gamma 1.0 + erasure repair cap 20,000 CU, fractions [0.03, 0.15],
+//     dfsCap 15,000 CU) -> Pass 1 attempt-0 BP-Decimation (cap1 =
+//     min(48,000, remaining/unattempted)) -> Pass 2 greedy continuation attempt>=1
+//     (cap2 = min(PER_LARGE - cuAttempt0, remaining)).
+//   GLOBAL 300,000 CU, PER_LARGE 110,000 CU. All budgets are WORK-based
+//   (line solves), NEVER wall-clock based — deterministic.
+//   Fallback-first: '.' grids are written for all 10 puzzles first, then
+//   overwritten only by solutions that pass full verify().
+// solveLine/lineSolve/probe/verify come from nonogram.mjs (kit, verbatim).
+// bpLine / DFS / BP-Decimation / Repair were written in this session from DESIGN.md.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gridText, readPuzzle } from './puzzle.mjs';
@@ -47,8 +47,8 @@ function mulberry32(a) {
   };
 }
 
-// bpLine(line, L, clue, msgIn, msgOut, postOut, gamma): eksak, Forward-Backward.
-// Return false bila line tidak punya placement yang cocok (kontradiksi).
+// bpLine(line, L, clue, msgIn, msgOut, postOut, gamma): exact, Forward-Backward.
+// Returns false when the line has no fitting placement (contradiction).
 function bpLine(line, L, clue, msgIn, msgOut, postOut, gamma) {
   const k = clue.length;
   if (k === 0) {
@@ -137,13 +137,13 @@ function bpLine(line, L, clue, msgIn, msgOut, postOut, gamma) {
   return true;
 }
 
-// ================= DFS inkremental (kecil-menengah) =================
+// ================= Incremental DFS (small-medium) =================
 const COUNT_CAP = 4096;
 const PLACE_CAP = 32;
 const ENUM_CAP = 2048;
 
-// Enumerator placement (sudah diperbaiki: blok bukan-terakhir menolak bila
-// sel sesudah blok FILLED; blok terakhir rekursi dari s+len, bukan s+len+1).
+// Placement enumerator (fixed: a non-last block is rejected when the cell
+// after the block is FILLED; the last block recurses from s+len, not s+len+1).
 function placements(line, clue, cap) {
   const L = line.length, k = clue.length, out = [];
   const cur = new Int8Array(L).fill(EMPTY);
@@ -176,7 +176,7 @@ function placements(line, clue, cap) {
   return out;
 }
 
-// DP-count placement tanpa alokasi (scratch statis, stride 38, saturasi cap).
+// Allocation-free DP placement count (static scratch, stride 38, capped).
 const countBuf = new Float64Array(71 * 38);
 function countPlacementsT(line, clue, cap) {
   const S = 38;
@@ -281,9 +281,9 @@ function solveDFS(puzzle, maxCU = 500000) {
         return null;
       }
     }
-    // Fraction cell branch: sel unknown yang fraksi FILLED-nya paling miring,
-    // cabang nilai mayoritas dulu. Bila enumerasi terpotong -> fallback sel
-    // unknown pertama, FILLED dulu.
+    // Fraction cell branch: pick the unknown cell whose FILLED fraction is
+    // most skewed, branch on the majority value first. When enumeration is
+    // truncated, fall back to the first unknown cell, FILLED first.
     let cell = -1, firstVal = FILLED;
     {
       const buf = pick.dir === 0 ? rowBuf : colBuf;
@@ -330,7 +330,7 @@ function solveDFS(puzzle, maxCU = 500000) {
   return { solution: sol, work, complete: !out, nodes };
 }
 
-// ================= BP-Decimation (puzzle besar) =================
+// ================= BP-Decimation (large puzzles) =================
 const topCell = new Int32Array(5);
 const topConfA = new Float64Array(5);
 const topPostA = new Float64Array(5);
@@ -339,7 +339,7 @@ const candPost = new Float64Array(72 * 72);
 
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-// Tail DFS minimal: sel UNKNOWN pertama, FILLED dulu, lineSolve inkremental.
+// Minimal tail DFS: first UNKNOWN cell, FILLED first, incremental lineSolve.
 function tailDFS(puzzle, startGrid, maxWork) {
   const { width: W, height: H } = puzzle;
   let work = 0, out = false;
@@ -366,8 +366,9 @@ function tailDFS(puzzle, startGrid, maxWork) {
   return { solution: sol, work };
 }
 
-// solveBPDecimate: BP sweep + desimasi batch sel conf tertinggi + tail DFS.
-// startAttempt/maxAttempts: Pass 1 jalan attempt=0 saja, Pass 2 lanjut >=1.
+// solveBPDecimate: BP sweeps + batch decimation of the highest-confidence
+// cells + tail DFS. startAttempt/maxAttempts: Pass 1 runs attempt 0 only,
+// Pass 2 continues from attempt >= 1.
 function solveBPDecimate(puzzle, rootGrid, maxCU, puzzleIdx, gammaFirst = false, startAttempt = 0, maxAttempts = Infinity) {
   const { width: W, height: H } = puzzle;
   let cu = 0;
@@ -467,7 +468,8 @@ function solveBPDecimate(puzzle, rootGrid, maxCU, puzzleIdx, gammaFirst = false,
         if (res.solution !== null && verify(puzzle, res.solution)) return { solution: res.solution, cuUsed: cu, attempt };
         break;
       }
-      // Desimasi: kandidat UNKNOWN urut conf menurun (tie-break indeks).
+      // Decimation: UNKNOWN candidates ordered by decreasing confidence
+      // (index tie-break).
       let nTop = 0;
       for (let i = 0; i < W * H; i++) {
         if (grid[i] !== UNKNOWN) continue;
@@ -552,10 +554,11 @@ function solveBPDecimate(puzzle, rootGrid, maxCU, puzzleIdx, gammaFirst = false,
 }
 
 // ================= Repair: Long-Sweep + Erasure Repair + Smart Tail DFS =================
-// Cek clue garis penuh (O(L), 0 CU) — PERBAIKAN BUG Neon #487 (WAJIB):
-// propagateInc HARUS memeriksa garis kotor yang sudah penuh (u === 0) dengan
-// lineValid dan mengembalikan 'contradiction' bila melanggar; tanpa ini garis
-// penuh-yang-melanggar lolos sampai verify() di daun dan DFS menyelam buta.
+// Full-line clue check (O(L), 0 CU) — REQUIRED FIX for the Neon #487 bug:
+// propagateInc MUST check dirty lines that are already full (u === 0) with
+// lineValid and return 'contradiction' when they violate the clue; without
+// this, a full-but-violating line slips through until verify() at the leaf
+// and the DFS dives blindly.
 function lineValid(line, clue) {
   let k = 0, run = 0;
   for (let i = 0; i < line.length; i++) {
@@ -566,7 +569,7 @@ function lineValid(line, clue) {
   return k === clue.length;
 }
 
-// Long-sweep BP murni (tanpa desimasi): kembalikan cand + conf.
+// Pure long-sweep BP (no decimation): returns cand + conf.
 function longSweep(puzzle, rootGrid, sweeps = 95, damp = 0.35, gamma = 1.0) {
   const { width: W, height: H } = puzzle;
   const grid = rootGrid.slice();
@@ -616,8 +619,8 @@ function longSweep(puzzle, rootGrid, sweeps = 95, damp = 0.35, gamma = 1.0) {
   return { cand, conf, cu, solved: false, mR2C, mC2R };
 }
 
-// Smart Tail DFS: MRV (garis UNKNOWN tersedikit), sel paling yakin di garis
-// itu, cabang nilai cand[cell] dulu.
+// Smart Tail DFS: MRV (line with fewest UNKNOWN cells), most-confident cell
+// on that line, branch on cand[cell] first.
 function smartTailDFS(puzzle, startGrid, cand, confArr, maxWork) {
   const { width: W, height: H, rows, cols } = puzzle;
   const rowBuf = new Int8Array(W), rowOut = new Int8Array(W);
@@ -708,10 +711,11 @@ function smartTailDFS(puzzle, startGrid, cand, confArr, maxWork) {
   return { solution: sol, work };
 }
 
-// Conflict-Core Erasure Repair: hapus baris/kolom melanggar + p% sel
-// berkeyakinan terendah (fraksi [0,03, 0,15] — 0,08 DIBUANG), propagasi
-// solveLine dengan ekspansi konflik (<=24x), lalu Smart Tail DFS bila sisa
-// UNKNOWN <= 550. Urutan hapus: conf menaik (lama).
+// Conflict-Core Erasure Repair: erase all clue-violating rows/columns plus
+// p% of the lowest-confidence cells (fractions [0.03, 0.15] — 0.08 DISCARDED),
+// propagate with solveLine and conflict expansion (<=24x), then Smart Tail
+// DFS when the remaining UNKNOWN count is <= 550. Erasure order: ascending
+// confidence (original order).
 function tryBPErasureRepair(puzzle, rootGrid, cand, confArr, maxBudget) {
   const { width: W, height: H, rows, cols } = puzzle;
   const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
@@ -817,7 +821,7 @@ function tryBPErasureRepair(puzzle, rootGrid, cand, confArr, maxBudget) {
   return { solution: null, work: usedWork, nBad, skipped: false };
 }
 
-// ================= Orkestrasi (DESIGN.md §5, v3.1) =================
+// ================= Orchestration (DESIGN.md §5, v3.1) =================
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
@@ -827,8 +831,9 @@ const puzzles = ids.map((id) => ({
   puzzle: readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')),
 }));
 
-// FALLBACK DULU (wajib): tulis grid '.' sah untuk ke-10 puzzle SEBELUM solver
-// jalan — crash di tengah jalan tidak boleh meninggalkan puzzle tanpa berkas.
+// FALLBACK FIRST (required): write valid all-'.' grids for all 10 puzzles
+// BEFORE the solver runs — a crash mid-run must never leave a puzzle
+// without a valid file.
 for (const { id, puzzle } of puzzles) {
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, new Int8Array(puzzle.width * puzzle.height)));
@@ -839,7 +844,7 @@ const lines = [];
 const out = {};
 
 function writeSolution(id, puzzle, sol) {
-  // Hanya ditimpa bila lolos verify() penuh.
+  // Overwrite only when the solution passes full verify().
   if (sol !== null && verify(puzzle, sol)) {
     writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, sol));
     out[id] = sol;
@@ -848,7 +853,7 @@ function writeSolution(id, puzzle, sol) {
   return false;
 }
 
-// Tahap kecil-menengah (urut id): DFS inkremental, fallback BP-Decimation.
+// Small-medium stage (id order): incremental DFS, BP-Decimation fallback.
 for (const { id, puzzle } of puzzles) {
   const { width: W, height: H } = puzzle;
   if (W * H > 2500) continue;
@@ -868,7 +873,7 @@ for (const { id, puzzle } of puzzles) {
   lines.push(`${id} ${W}x${H} ${how} solved=${ok} cu=${Math.round(cu)}`);
 }
 
-// Raksasa: kumpulkan dulu (urut id), root lineSolve(5000) — TANPA probe.
+// Large puzzles: collect first (id order), root lineSolve(5000) — NO probe.
 const bigs = puzzles.filter(({ puzzle }) => puzzle.width * puzzle.height > 2500);
 const roots = bigs.map(({ puzzle }) => {
   const root = new Int8Array(puzzle.width * puzzle.height).fill(UNKNOWN);
@@ -879,11 +884,11 @@ const roots = bigs.map(({ puzzle }) => {
 const cuBig = new Array(bigs.length).fill(0);
 const solvedBig = new Array(bigs.length).fill(false);
 
-// Pass R — Repair dulu: long-sweep 95x + erasure repair.
+// Pass R — Repair first: 95x long-sweep + erasure repair.
 for (let b = 0; b < bigs.length; b++) {
   const { id, puzzle } = bigs[b];
   if (GLOBAL_BUDGET - cuUsed < 3500) {
-    lines.push(`${id} ${puzzle.width}x${puzzle.height} bp-r SKIP sisa=${Math.round(GLOBAL_BUDGET - cuUsed)}`);
+    lines.push(`${id} ${puzzle.width}x${puzzle.height} bp-r SKIP remaining=${Math.round(GLOBAL_BUDGET - cuUsed)}`);
     continue;
   }
   const sw = longSweep(puzzle, roots[b].root, 95, 0.35, 1.0);
@@ -905,7 +910,7 @@ for (let b = 0; b < bigs.length; b++) {
   lines.push(`${id} ${puzzle.width}x${puzzle.height} bp-r solved=${ok} cu=${Math.round(sw.cu + r.work)} nBad=${r.nBad}`);
 }
 
-// Pass 1 — attempt=0 untuk semua raksasa yang belum pecah.
+// Pass 1 — attempt 0 for every not-yet-solved large puzzle.
 for (let b = 0; b < bigs.length; b++) {
   if (solvedBig[b]) continue;
   const { id, puzzle } = bigs[b];
@@ -918,7 +923,7 @@ for (let b = 0; b < bigs.length; b++) {
   lines.push(`${id} ${puzzle.width}x${puzzle.height} bp-p1 solved=${ok} cu=${Math.round(r.cuUsed)} cap1=${cap1}`);
 }
 
-// Pass 2 — greedy continuation attempt>=1 untuk yang belum pecah.
+// Pass 2 — greedy continuation attempt >= 1 for the remaining ones.
 for (let b = 0; b < bigs.length; b++) {
   if (solvedBig[b]) continue;
   const { id, puzzle } = bigs[b];
@@ -935,4 +940,4 @@ for (let b = 0; b < bigs.length; b++) {
 }
 
 console.log(lines.join('\n'));
-console.log(`TOTAL: ${solved}/10 skor=${solved * 100000} cu=${Math.round(cuUsed)}`);
+console.log(`TOTAL: ${solved}/10 score=${solved * 100000} cu=${Math.round(cuUsed)}`);
